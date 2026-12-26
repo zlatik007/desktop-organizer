@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-26
+
+### Added
+
+- Scanning of installed programs when creating and editing a group. Programs are split into categories: **"Programs from Microsoft Store"** and **"User-installed programs"**. Service system apps are hidden.
+- The group window now has two tabs: **"Desktop shortcuts"** and **"Installed programs"**. A program can be added to a group even if it has no desktop shortcut.
+- Sending several groups to the desktop at once: mark groups with checkboxes, right-click and choose **"Desktop shortcut"**.
+- The app entity is now called a **"group"** instead of a "widget". Old data and shortcuts keep working.
+- A shared `data/` folder for source runs and the portable build. Old data files are moved automatically.
+
+### Changed
+
+- Creating desktop shortcuts and opening items run in the background — the window no longer freezes.
+- Desktop shortcut scanning is faster: shortcuts are resolved in batches through PowerShell with timeouts.
+- App version: 3.0.
+
+### Fixed
+
+- Group shortcuts are created correctly both in the installed build and when running from source.
+- Shortcut resolving no longer blocks the interface.
+
 ## [2.0.1] - 2026-08-21
 
 ### Fixed

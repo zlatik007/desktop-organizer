@@ -1,13 +1,17 @@
 # Desktop Organizer
 
-**Desktop Organizer** is a Windows application that helps you declutter your desktop by organizing files, folders, and shortcuts into customizable groups called **"widgets"**. Stop searching through a messy desktop — launch what you need in just a few clicks.
+**Desktop Organizer** is a Windows application that helps you declutter your desktop by organizing files, folders, shortcuts, and installed programs into customizable groups. Stop searching through a messy desktop — launch what you need in just a few clicks.
 
 ## Features
 
-- **Create widgets** — group desktop items by project, category, or any way you like
-- **Launch items directly** — open files, folders, and applications right from your widgets
+- **Create groups** — group desktop items by project, category, or any way you like
+- **Installed programs** — pick programs from Microsoft Store and user-installed programs, even without desktop shortcuts
+- **Launch items directly** — open files, folders, and applications right from your groups
 - **Custom display names** — rename items in the interface without affecting the original files
 - **Add any files and folders** — add items from anywhere on your hard drive
+- **Item order** — reorder items by drag & drop or with buttons, the order is saved
+- **Remove items from a group** — remove items without deleting files from disk
+- **Several shortcuts at once** — create desktop shortcuts for several groups in one step
 - **Keyboard shortcuts** — work faster with key combinations
 - **Screen reader support** — NVDA, JAWS, and Narrator
 - **Multilingual interface** — switch the UI language

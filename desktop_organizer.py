@@ -31,12 +31,13 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QLineEdit,
+    QStackedWidget,
     QFileDialog,
     QMessageBox,
     QProgressDialog,
     QDialog,
     QMenu)
-APP_VERSION = "2.0.1"
+APP_VERSION = "3.0"
 # Name of the source script. Used to recognize widget shortcuts that a dev
 # (source-code) run left bound to python, so the packaged app can reclaim
 # them and the widget launches the installed program instead of the source.
@@ -56,10 +57,31 @@ def _normalize_version(tag: str) -> str:
 def is_newer_version(latest: str) -> bool:
     """True when the given version string is newer than the running app."""
     return _version_tuple(latest) > _version_tuple(APP_VERSION)
+def _dev_project_root_for_build():
+    """When the portable build runs from the project's dist folder, return
+    the project root so the source run and the build use the same data."""
+    if not getattr(sys, "frozen", False):
+        return None
+    exe_dir = Path(sys.executable).resolve().parent
+    if exe_dir.parent.name.lower() == "dist":
+        root = exe_dir.parent.parent
+        if (root / "desktop_organizer.py").exists():
+            return root
+    return None
+
+
 def _pick_config_dir() -> Path:
     """Store settings next to the program (portable). Falls back to the
-    per-user folder only if the program folder is not writable."""
-    candidate = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+    per-user folder only if the program folder is not writable.
+
+    A build launched from the project's dist folder shares the project's data
+    folder with the source run, so widgets created in the build are visible
+    when testing with python and vice versa."""
+    if getattr(sys, "frozen", False):
+        base = _dev_project_root_for_build() or Path(sys.executable).resolve().parent
+    else:
+        base = Path(__file__).resolve().parent
+    candidate = base
     try:
         candidate.mkdir(parents=True, exist_ok=True)
         probe = candidate / ".write_probe"
@@ -79,6 +101,9 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 # Kept in a separate file so widgets.json stays backward compatible.
 NAMES_STORAGE_FILE = DATA_DIR / "names.json"
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+# Whether item names in widgets drop the file extension. Kept in memory so
+# building a list does not re-read settings.json for every item.
+HIDE_FILE_EXTENSIONS = False
 LANG_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 def _migrate_legacy_data_files():
@@ -101,7 +126,7 @@ def load_settings() -> dict:
                 return json.load(f)
     except Exception:
         pass
-    return {"language": "en", "confirm_exit": True}
+    return {"language": "en", "confirm_exit": True, "hide_file_extensions": False}
 def save_settings(settings: dict):
     try:
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -214,6 +239,7 @@ def tr(key: str, **kwargs) -> str:
     except Exception:
         return text
 load_translations(load_settings().get("language", "en"))
+HIDE_FILE_EXTENSIONS = bool(load_settings().get("hide_file_extensions", False))
 _speech_queue = queue.Queue(maxsize=8)
 _speech_worker_started = False
 _speech_lock = threading.Lock()
@@ -668,7 +694,13 @@ def move_to_recycle_bin(path: Path) -> bool:
             f"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{_ps_escape(str(path_p))}', "
             f"'OnlyErrorDialogs', 'SendToRecycleBin')"
         )
-        res_ps = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], creationflags=CREATE_NO_WINDOW)
+        try:
+            res_ps = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                creationflags=CREATE_NO_WINDOW, timeout=20,
+            )
+        except Exception:
+            return False
         ok = res_ps.returncode == 0
         if ok:
             _notify_shell_file_deleted(path_p)
@@ -703,8 +735,32 @@ def delete_permanently(path: Path) -> bool:
         return not path_p.exists()
     except Exception:
         return False
+_desktop_path_cache = None
+
+
 def get_desktop_path() -> Path:
-    return Path(os.path.expanduser("~/Desktop"))
+    """Real path of the user's Desktop, including OneDrive redirects."""
+    global _desktop_path_cache
+    if _desktop_path_cache is not None:
+        return _desktop_path_cache
+    result = None
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as k:
+                value, _ = winreg.QueryValueEx(k, "Desktop")
+            p = Path(os.path.expandvars(value))
+            if p.exists():
+                result = p
+        except Exception:
+            result = None
+    if result is None:
+        result = Path(os.path.expanduser("~/Desktop"))
+    _desktop_path_cache = result
+    return result
 def get_desktop_shortcut_path(widget_name: str) -> Path:
     return get_desktop_path() / f"{widget_name}.lnk"
 def get_public_desktop_path() -> Path:
@@ -718,7 +774,7 @@ def is_on_desktop(path: Path) -> bool:
                (public_desktop in target.parents or target.parent == public_desktop)
     except Exception:
         return False
-def resolve_shortcut_targets_batch(shortcut_paths):
+def resolve_shortcut_targets_batch(shortcut_paths, should_stop=None):
     """Resolve the targets of many .lnk files with a single PowerShell call."""
     result = {}
     if not shortcut_paths:
@@ -734,19 +790,21 @@ def resolve_shortcut_targets_batch(shortcut_paths):
     chunk_size = 40
     keys = list(resolved_map)
     for start in range(0, len(keys), chunk_size):
+        if should_stop is not None and should_stop():
+            break
         chunk = keys[start:start + chunk_size]
         path_args = ", ".join("'" + _ps_escape(k) + "'" for k in chunk)
         ps_cmd = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$WshShell = New-Object -ComObject WScript.Shell; "
             "$paths = @(" + path_args + "); "
-            "foreach ($p in $paths) { "
-            "$sh = $WshShell.CreateShortcut($p); "
+            "foreach ($p in $paths) { " 
+            "$sh = $WshShell.CreateShortcut($p); " 
             "Write-Output ($p + \"`t\" + $sh.TargetPath) }"
         )
         try:
             res = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 creationflags=CREATE_NO_WINDOW, timeout=30,
             )
@@ -761,40 +819,148 @@ def resolve_shortcut_targets_batch(shortcut_paths):
     for k, p in resolved_map.items():
         result.setdefault(k, p)
     return result
-def _write_desktop_shortcut(shortcut_path: Path, widget_name: str):
+def _write_desktop_shortcut(shortcut_path: Path, widget_name: str) -> bool:
     """Create (or overwrite) a .lnk at shortcut_path that opens the given
-    widget with the installed (packaged) copy of the program.
-
-    Only the packaged copy creates or rewrites widget shortcuts. A copy
-    launched from source code must not bind a desktop shortcut to the
-    source folder: that would make the widget keep launching the dev copy
-    (and reading the dev folder's data) instead of the installed program.
-    """
-    if not getattr(sys, "frozen", False):
-        return
-    target_path = Path(sys.executable).resolve()
-    args_str = f'"{widget_name}"'
-    work_dir = Path(sys.argv[0]).resolve().parent
-    ps_cmd = (
-        f"$WshShell = New-Object -ComObject WScript.Shell; "
-        f"$Shortcut =$WshShell.CreateShortcut('{_ps_escape(str(shortcut_path))}'); "
-        f"$Shortcut.TargetPath = '{_ps_escape(str(target_path))}'; "
-        f"$Shortcut.Arguments = '{_ps_escape(args_str)}'; "
-        f"$Shortcut.WorkingDirectory = '{_ps_escape(str(work_dir))}'; "
-        f"$Shortcut.Save()"
-    )
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], creationflags=CREATE_NO_WINDOW)
-def create_desktop_shortcut(widget_name: str) -> bool:
-    """Create (or refresh) the desktop shortcut for a widget. Returns True
-    when the shortcut is in place; False when the running copy cannot
-    create shortcuts (a dev copy started from source code) or on failure."""
-    if not getattr(sys, "frozen", False):
-        return False
+    widget. A packaged build points the shortcut at its exe. A source run
+    points it at the python interpreter and this script so shortcuts work
+    in both modes. Returns True only when the .lnk file really exists."""
     try:
-        _write_desktop_shortcut(get_desktop_shortcut_path(widget_name), widget_name)
-        return True
+        if getattr(sys, "frozen", False):
+            target_path = Path(sys.executable).resolve()
+            args_str = f'"{widget_name}"'
+            work_dir = target_path.parent
+        else:
+            exe = Path(sys.executable).resolve()
+            pythonw = exe.with_name("pythonw.exe")
+            target_path = pythonw if pythonw.exists() else exe
+            script_path = Path(sys.argv[0]).resolve()
+            args_str = f'"{script_path}" "{widget_name}"'
+            work_dir = script_path.parent
+        shortcut_path = Path(shortcut_path)
+        try:
+            shortcut_path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        ps_cmd = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"$WshShell = New-Object -ComObject WScript.Shell; "
+            f"$Shortcut = $WshShell.CreateShortcut('{_ps_escape(str(shortcut_path))}'); "
+            f"$Shortcut.TargetPath = '{_ps_escape(str(target_path))}'; "
+            f"$Shortcut.Arguments = '{_ps_escape(args_str)}'; "
+            f"$Shortcut.WorkingDirectory = '{_ps_escape(str(work_dir))}'; "
+            f"$Shortcut.Save()"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            creationflags=CREATE_NO_WINDOW, timeout=20,
+        )
+        return shortcut_path.exists()
     except Exception:
         return False
+
+
+def create_desktop_shortcut(widget_name: str) -> bool:
+    """Create (or refresh) the desktop shortcut for a widget. Returns True
+    when the shortcut is in place."""
+    try:
+        return _write_desktop_shortcut(get_desktop_shortcut_path(widget_name), widget_name)
+    except Exception:
+        return False
+
+
+class ShortcutCreateWorker(QThread):
+    """Create a desktop shortcut off the GUI thread so PowerShell cannot
+    freeze the window."""
+    completed = pyqtSignal(bool, str)  # (success, widget_name)
+
+    def __init__(self, widget_name, parent=None):
+        super().__init__(parent)
+        self.widget_name = widget_name
+
+    def run(self):
+        ok = False
+        try:
+            ok = create_desktop_shortcut(self.widget_name)
+        finally:
+            self.completed.emit(ok, self.widget_name)
+
+
+_running_shortcut_workers = set()
+
+
+idor_placeholder = None
+
+def create_desktop_shortcut_async(widget_name: str, parent=None):
+    """Create a desktop shortcut in the background and announce the result."""
+    worker = ShortcutCreateWorker(widget_name)
+    _running_shortcut_workers.add(worker)
+
+    def on_done(ok, name):
+        _running_shortcut_workers.discard(worker)
+        try:
+            worker.deleteLater()
+        except Exception:
+            pass
+        if ok:
+            announce_speech(tr("shortcut_created_announce", name=name))
+        else:
+            announce_speech(tr("shortcut_unavailable_announce"))
+
+        worker.completed.connect(on_done)
+    worker.start()
+    return worker
+
+
+class ShortcutsCreateWorker(QThread):
+    """Create desktop shortcuts for several widgets off the GUI thread."""
+    completed = pyqtSignal(int, list)  # (created count, failed widget names)
+
+    def __init__(self, widget_names, parent=None):
+        super().__init__(parent)
+        self.widget_names = list(widget_names)
+
+    def run(self):
+        created = 0
+        failed = []
+        for widget_name in self.widget_names:
+            ok = False
+            try:
+                ok = create_desktop_shortcut(widget_name)
+            except Exception:
+                ok = False
+            if ok:
+                created += 1
+            else:
+                failed.append(widget_name)
+        self.completed.emit(created, failed)
+
+
+def create_desktop_shortcuts_async(widget_names, parent=None):
+    """Create desktop shortcuts for several widgets in one background job."""
+    names = [n for n in widget_names if n]
+    if not names:
+        return None
+    if len(names) == 1:
+        return create_desktop_shortcut_async(names[0], parent=parent)
+    worker = ShortcutsCreateWorker(names)
+    _running_shortcut_workers.add(worker)
+
+    def on_done(created, failed):
+        _running_shortcut_workers.discard(worker)
+        try:
+            worker.deleteLater()
+        except Exception:
+            pass
+        if failed:
+            announce_speech(tr("shortcuts_unavailable_announce"))
+        else:
+            announce_speech(tr("shortcuts_created_announce", count=created))
+
+    worker.completed.connect(on_done)
+    worker.start()
+    return worker
+
+
 def _parse_quoted_args(arguments: str) -> list:
     """Extract the double-quoted tokens from a shortcut's argument string.
     Widget names may contain spaces, so a naive split would break them."""
@@ -880,7 +1046,7 @@ def resolve_shortcut_details_batch(shortcut_paths):
         )
         try:
             res = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 creationflags=CREATE_NO_WINDOW, timeout=30,
             )
@@ -962,13 +1128,8 @@ class ShortcutRepairWorker(QThread):
     def run(self):
         repair_orphaned_desktop_shortcuts()
 def delete_desktop_shortcut(widget_name: str) -> bool:
-    """Remove the desktop shortcut(s) for a widget. Returns True when the
-    removal was attempted; False when the running copy may not manage
-    shortcuts (a dev copy started from source code)."""
-    if not getattr(sys, "frozen", False):
-        # Dev copies must not remove the installed app's desktop shortcuts;
-        # the source run works only with its own folder's data.
-        return False
+    """Remove the desktop shortcut(s) for a widget. Works in both the
+    packaged build and a source run."""
     try:
         shortcut_path = get_desktop_shortcut_path(widget_name)
         public_shortcut = get_public_desktop_path() / f"{widget_name}.lnk"
@@ -988,6 +1149,172 @@ class AccessibleSmartButton(QPushButton):
         self._is_available = available
         self.setEnabled(available)
         self.setToolTip("" if available else "Action unavailable, select items")
+APPS_FOLDER_PREFIX = "shell:AppsFolder\\"
+
+# Store packages that are too system-level to show in the program list.
+SYSTEM_STORE_PACKAGE_HINTS = (
+    "microsoft.windows.shell", "microsoft.windows.search", "microsoft.windows.lockapp",
+    "microsoft.windows.startmenuexperiencehost", "microsoft.windows.sec",
+    "microsoft.windows.cbspreview", "microsoft.windows.printdialog",
+    "microsoft.windows.cloudexperiencehost", "microsoft.windows.secureassessmentbrowser",
+    "microsoft.aad.brokerplugin", "microsoft.accountscontrol",
+    "microsoft.windows.experiencehost", "microsoft.windows.shellexperiencehost",
+    "microsoft.windows.immersivecontrolpanel", "microsoft.creddialoghost",
+    "microsoft.windows.contentdeliverymanager", "microsoft.windows.appruntime",
+    "microsoft.549981c3f5f10", "microsoft.winget", "microsoft.getstarted",
+    "microsoftwindows.client.cbs", "microsoftwindows.client.core",
+    "microsoftwindows.client.coreai", "microsoft.sechealthui",
+)
+
+PROGRAM_TARGET_SUFFIXES = {".exe", ".com", ".bat", ".cmd"}
+PROGRAM_NAME_SKIP_WORDS = (
+    "uninstall", "unins", "удалить", "деинсталл", "remove",
+    "help", "справка", "readme", "website", "сайт", "manual", "руководство",
+)
+
+
+def is_apps_folder_target(path_str) -> bool:
+    return str(path_str).lower().startswith(APPS_FOLDER_PREFIX.lower())
+
+
+def entry_key(path_str) -> str:
+    """Normalized key used to compare list entries (files, apps, appsfolder ids)."""
+    if is_apps_folder_target(path_str):
+        return str(path_str).lower()
+    return safe_resolve_str(Path(str(path_str)))
+
+
+def apps_folder_display_hint(path_str: str) -> str:
+    """Readable fallback name for a Store app when no friendly name is saved."""
+    value = str(path_str)
+    rest = value[len(APPS_FOLDER_PREFIX):] if is_apps_folder_target(value) else value
+    package = rest.split("!")[0].split("_")[0]
+    return package or rest
+
+
+def scan_store_apps(should_stop=None):
+    """List apps installed from Microsoft Store (Start menu visible apps).
+    Returns [(display_name, "shell:AppsFolder\\PackageFamily!AppId")]."""
+    ps_cmd = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Get-StartApps | ForEach-Object { Write-Output ($_.Name + \"`t\" + $_.AppID) }"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=CREATE_NO_WINDOW, timeout=30,
+        )
+    except Exception:
+        return []
+    apps = []
+    seen = set()
+    for line in res.stdout.lstrip("\ufeff").splitlines():
+        if should_stop is not None and should_stop():
+            break
+        name, sep, app_id = line.partition("\t")
+        name = name.strip()
+        app_id = app_id.strip()
+        # Packaged apps have AppUserModelID "PackageFamilyName!AppId".
+        if not sep or not app_id or "!" not in app_id:
+            continue
+        package = app_id.split("!", 1)[0].lower()
+        if any(hint in package for hint in SYSTEM_STORE_PACKAGE_HINTS):
+            continue
+        target = APPS_FOLDER_PREFIX + app_id
+        key = target.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        apps.append((name or apps_folder_display_hint(target), target))
+    apps.sort(key=lambda x: x[0].casefold())
+    return apps
+
+
+def scan_user_programs(should_stop=None):
+    """List user-installed programs from Start menu shortcuts.
+    Returns [(display_name, exe_path)]. System tools are skipped."""
+    start_dirs = []
+    for env_var in ("APPDATA", "PROGRAMDATA"):
+        base = os.environ.get(env_var)
+        if base:
+            start_dirs.append(Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    lnk_paths = []
+    for base in start_dirs:
+        if not base.exists():
+            continue
+        try:
+            for lnk in base.rglob("*.lnk"):
+                if should_stop is not None and should_stop():
+                    break
+                if "startup" in {part.lower() for part in lnk.parts}:
+                    continue
+                lnk_paths.append(lnk)
+        except Exception:
+            continue
+    if not lnk_paths:
+        return []
+    resolved = resolve_shortcut_targets_batch(lnk_paths, should_stop=should_stop)
+    blocked_dirs = []
+    for raw in (os.environ.get("WINDIR", r"C:\Windows"),
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps")):
+        if raw:
+            blocked_dirs.append(str(Path(raw)).lower())
+    programs = []
+    seen_targets = set()
+    seen_names = set()
+    for lnk in lnk_paths:
+        if should_stop is not None and should_stop():
+            break
+        try:
+            key = str(lnk.resolve())
+        except Exception:
+            key = str(lnk)
+        target = resolved.get(key, lnk)
+        try:
+            if target.suffix.lower() not in PROGRAM_TARGET_SUFFIXES:
+                continue
+            if not target.exists() or not target.is_file():
+                continue
+            low_target = str(target).lower()
+            if any(low_target.startswith(b) for b in blocked_dirs if b):
+                continue
+            if "unins" in low_target:
+                continue
+            display = lnk.stem
+            low_name = display.lower()
+            if any(word in low_name for word in PROGRAM_NAME_SKIP_WORDS):
+                continue
+            target_key = safe_resolve_str(target)
+            if target_key in seen_targets or low_name in seen_names:
+                continue
+            seen_targets.add(target_key)
+            seen_names.add(low_name)
+            programs.append((display, str(target)))
+        except Exception:
+            continue
+    programs.sort(key=lambda x: x[0].casefold())
+    return programs
+
+
+class InstalledProgramsWorker(QThread):
+    finished = pyqtSignal(list, list)
+
+    def run(self):
+        stop = self.isInterruptionRequested
+        store_apps = []
+        user_programs = []
+        try:
+            store_apps = scan_store_apps(stop)
+        except Exception:
+            pass
+        try:
+            user_programs = scan_user_programs(stop)
+        except Exception:
+            pass
+        self.finished.emit(store_apps, user_programs)
+
+
 class DesktopScanWorker(QThread):
     finished = pyqtSignal(list)
     def run(self):
@@ -1005,7 +1332,9 @@ class DesktopScanWorker(QThread):
                 except Exception:
                     continue
                 lnk_paths = [f for f in dir_entries if f.suffix.lower() == ".lnk"]
-                resolved = resolve_shortcut_targets_batch(lnk_paths)
+                resolved = resolve_shortcut_targets_batch(
+                    lnk_paths, should_stop=self.isInterruptionRequested
+                )
                 for file_path in dir_entries:
                     if self.isInterruptionRequested():
                         break
@@ -1018,7 +1347,13 @@ class DesktopScanWorker(QThread):
                         target = file_path
                     else:
                         continue
-                    items.append((file_path.stem, target, file_path))
+                    # Shortcuts keep their friendly name; real files follow
+                    # the "hide file extensions" setting.
+                    if file_path.suffix.lower() == ".lnk":
+                        display_name = file_path.stem
+                    else:
+                        display_name = item_display_name(file_path)
+                    items.append((display_name, target, file_path))
         except Exception:
             pass
         self.finished.emit(items)
@@ -1119,11 +1454,22 @@ def safe_resolve_str(path: Path) -> str:
         return str(Path(path).resolve()).lower()
     except Exception:
         return str(path).lower()
-def item_display_name(path: Path, hide_extension: bool = False) -> str:
+def item_display_name(path: Path) -> str:
+    """Item name for display in widgets. Files keep their extension unless
+    the "hide file extensions" setting is on; folders are never touched."""
+    if is_apps_folder_target(path):
+        return apps_folder_display_hint(str(path))
     name = path.name if path.name else str(path)
-    if hide_extension and path.is_file():
+    if HIDE_FILE_EXTENSIONS and path.is_file():
         return path.stem
     return name
+
+
+def set_hide_file_extensions(value: bool):
+    """Apply the "hide file extensions" setting for names built afterwards.
+    Widgets read it when they (re)load their item list."""
+    global HIDE_FILE_EXTENSIONS
+    HIDE_FILE_EXTENSIONS = bool(value)
 def item_display_name_for(widget_name: str, path: Path, names_data=None) -> str:
     """Display name of an item inside a widget: the custom override if set,
     otherwise the item's real name. The file on disk is never touched."""
@@ -1134,7 +1480,7 @@ def item_display_name_for(widget_name: str, path: Path, names_data=None) -> str:
         override = overrides.get(str(path))
         if override:
             return override
-    return item_display_name(path, hide_extension=True)
+    return item_display_name(path)
 class SettingsDialog(QDialog):
     """Language/settings dialog. With language_only=True it becomes the
     compact language picker shown on the very first launch."""
@@ -1145,7 +1491,7 @@ class SettingsDialog(QDialog):
         self._original_lang = CURRENT_LANG
         self.selected_language = CURRENT_LANG
         self.setWindowTitle(tr("select_lang_title" if language_only else "settings_title"))
-        self.resize(380, 160 if language_only else 320)
+        self.resize(380, 160 if language_only else 380)
         layout = QVBoxLayout(self)
         if language_only:
             self.prompt_label = QLabel(tr("select_lang_prompt"))
@@ -1177,6 +1523,10 @@ class SettingsDialog(QDialog):
             self.close_on_launch_cb.setAccessibleName(tr("close_widget_on_launch_label"))
             self.close_on_launch_cb.setChecked(load_settings().get("close_widget_on_launch", True))
             layout.addWidget(self.close_on_launch_cb)
+            self.hide_extensions_cb = QCheckBox(tr("hide_file_extensions"))
+            self.hide_extensions_cb.setAccessibleName(tr("hide_file_extensions"))
+            self.hide_extensions_cb.setChecked(load_settings().get("hide_file_extensions", False))
+            layout.addWidget(self.hide_extensions_cb)
             self.check_now_btn = QPushButton(tr("update_check_now_btn"))
             self.check_now_btn.setAccessibleName(tr("update_check_now_btn"))
             self.check_now_btn.clicked.connect(self.check_updates_now)
@@ -1218,6 +1568,8 @@ class SettingsDialog(QDialog):
             self.auto_update_cb.setAccessibleName(tr("auto_check_updates"))
             self.close_on_launch_cb.setText(tr("close_widget_on_launch_label"))
             self.close_on_launch_cb.setAccessibleName(tr("close_widget_on_launch_label"))
+            self.hide_extensions_cb.setText(tr("hide_file_extensions"))
+            self.hide_extensions_cb.setAccessibleName(tr("hide_file_extensions"))
             self.check_now_btn.setText(tr("update_check_now_btn"))
             self.check_now_btn.setAccessibleName(tr("update_check_now_btn"))
         self.confirm_btn.setText(tr("confirm"))
@@ -1228,6 +1580,7 @@ class SettingsDialog(QDialog):
             self.confirm_exit = self.confirm_exit_cb.isChecked()
             self.check_updates = self.auto_update_cb.isChecked()
             self.close_widget_on_launch = self.close_on_launch_cb.isChecked()
+            self.hide_file_extensions = self.hide_extensions_cb.isChecked()
         load_translations(self.selected_language)
         super().accept()
     def check_updates_now(self):
@@ -1463,6 +1816,35 @@ class ItemOrderListWidget(QListWidget):
         return max(0, min(row, count))
 
 
+class LaunchItemWorker(QThread):
+    """Check that an item exists and open it off the GUI thread."""
+    launched = pyqtSignal()
+    missing = pyqtSignal()
+    failed = pyqtSignal(str)
+
+    def __init__(self, target_path: Path, parent=None):
+        super().__init__(parent)
+        self.target_path = target_path
+
+    def run(self):
+        try:
+            if is_apps_folder_target(self.target_path):
+                # Store apps are launched through the shell AppsFolder.
+                subprocess.Popen(["explorer.exe", str(self.target_path)])
+                self.launched.emit()
+                return
+            if not self.target_path.exists():
+                self.missing.emit()
+                return
+            os.startfile(str(self.target_path))
+            self.launched.emit()
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+_running_launch_workers = set()
+
+
 class WidgetViewDialog(QDialog):
     def __init__(self, widget_name, parent=None):
         super().__init__(parent)
@@ -1652,10 +2034,7 @@ class WidgetViewDialog(QDialog):
         self.items_menu.exec(self.items_list.viewport().mapToGlobal(pos))
     def create_shortcut_for_this_widget(self):
         """Create (or refresh) the desktop shortcut that opens this widget."""
-        if create_desktop_shortcut(self.widget_name):
-            announce_speech(tr("shortcut_created_announce", name=self.widget_name))
-        else:
-            announce_speech(tr("shortcut_unavailable_announce"))
+        create_desktop_shortcut_async(self.widget_name)
     def launch_or_open_selected_item(self):
         current_time = time.time()
         if current_time - self._last_launch_time < 0.6:
@@ -1668,17 +2047,40 @@ class WidgetViewDialog(QDialog):
         if not file_path_str:
             return
         target_path = Path(file_path_str)
-        if not target_path.exists():
+        item_name = item_display_name_for(self.widget_name, target_path)
+        announce_speech(tr("launching", name=item_name))
+        # Opening a path in Explorer can block for many seconds (network or
+        # removable drives, busy shell). Do it off the GUI thread so the
+        # window never freezes.
+        worker = LaunchItemWorker(target_path)
+        _running_launch_workers.add(worker)
+
+        def on_missing():
             report_warning(self, "element_not_found_msg", title_key="element_not_found_title")
-            return
-        try:
-            announce_speech(tr("launching", name=item_display_name_for(self.widget_name, target_path)))
-            os.startfile(str(target_path))
-            settings = load_settings()
-            if settings.get("close_widget_on_launch", True):
-                self.accept()
-        except Exception as e:
-            report_error(self, "launch_error_msg", e, title_key="launch_error_title")
+
+        def on_error(message):
+            report_error(self, "launch_error_msg", Exception(message), title_key="launch_error_title")
+
+        def on_launched():
+            try:
+                settings = load_settings()
+                if settings.get("close_widget_on_launch", True):
+                    self.accept()
+            except RuntimeError:
+                pass
+
+        def on_done():
+            _running_launch_workers.discard(worker)
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
+
+        worker.missing.connect(on_missing)
+        worker.failed.connect(on_error)
+        worker.launched.connect(on_launched)
+        worker.finished.connect(on_done)
+        worker.start()
     def rename_selected_item(self):
         """Set a custom display name for the selected item. The file on disk
         keeps its real name; only the name shown in the widget changes."""
@@ -1694,7 +2096,7 @@ class WidgetViewDialog(QDialog):
         if not isinstance(overrides, dict):
             overrides = {}
             names_data[self.widget_name] = overrides
-        current_name = overrides.get(path_str) or item_display_name(Path(path_str), hide_extension=True)
+        current_name = overrides.get(path_str) or item_display_name(Path(path_str))
         dialog = RenameItemDialog(current_name, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1713,7 +2115,7 @@ class WidgetViewDialog(QDialog):
             if item.data(Qt.ItemDataRole.UserRole) == path_str:
                 self.items_list.setCurrentItem(item)
                 break
-        final_name = new_name or item_display_name(Path(path_str), hide_extension=True)
+        final_name = new_name or item_display_name(Path(path_str))
         announce_speech(tr("item_renamed", name=final_name))
     def delete_selected_item(self):
         """Open the deletion dialog: mark the items to remove with checkboxes,
@@ -1761,15 +2163,35 @@ class WidgetCreationWizardDialog(QDialog):
         if self.is_editing:
             self.name_input.setText(edit_widget_name)
         layout.addWidget(self.name_input)
-        list_label = QLabel(tr("desktop_shortcuts_label"))
-        layout.addWidget(list_label)
+        # Two separate lists: desktop shortcuts and installed programs.
+        tabs_layout = QHBoxLayout()
+        self.desktop_list_btn = QPushButton(tr("desktop_shortcuts_tab"))
+        self.desktop_list_btn.setCheckable(True)
+        self.desktop_list_btn.setChecked(True)
+        self.desktop_list_btn.setAutoDefault(False)
+        self.desktop_list_btn.setDefault(False)
+        self.desktop_list_btn.clicked.connect(lambda: self.show_list_page(0))
+        self.programs_list_btn = QPushButton(tr("installed_programs_tab"))
+        self.programs_list_btn.setCheckable(True)
+        self.programs_list_btn.setAutoDefault(False)
+        self.programs_list_btn.setDefault(False)
+        self.programs_list_btn.clicked.connect(lambda: self.show_list_page(1))
+        tabs_layout.addWidget(self.desktop_list_btn)
+        tabs_layout.addWidget(self.programs_list_btn)
+        layout.addLayout(tabs_layout)
+        self.lists_stack = QStackedWidget()
         self.shortcuts_list = QListWidget()
-        list_label.setBuddy(self.shortcuts_list)
         self.shortcuts_list.itemChanged.connect(self.update_create_button_state)
         loading_item = QListWidgetItem(tr("scanning_shortcuts"))
         loading_item.setFlags(loading_item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+        self.programs_loading = True
         self.shortcuts_list.addItem(loading_item)
-        layout.addWidget(self.shortcuts_list)
+        self.programs_list = QListWidget()
+        self.programs_list.itemChanged.connect(self.update_create_button_state)
+        self.programs_list.addItem(QListWidgetItem(tr("scanning_programs")))
+        self.lists_stack.addWidget(self.shortcuts_list)
+        self.lists_stack.addWidget(self.programs_list)
+        layout.addWidget(self.lists_stack)
         add_items_layout = QHBoxLayout()
         add_file_btn = QPushButton(tr("add_file"))
         add_file_btn.setAccessibleName(tr("add_file_acc"))
@@ -1791,37 +2213,55 @@ class WidgetCreationWizardDialog(QDialog):
         self.update_create_button_state()
         # The field's purpose is announced via its accessible name, so no
         # separate speech announcement here (would duplicate the phrase).
+        self._scan_placeholder = False
+        self._desktop_scan_done = False
+        self._programs_result = None
+        self._programs_applied = False
         self.scan_worker = DesktopScanWorker()
         self.scan_worker.finished.connect(self.on_desktop_scanned)
         self.scan_worker.start()
+        # Installed programs (Store apps and user programs) are scanned in
+        # parallel, so a list with no desktop shortcuts can still pick apps.
+        self.programs_worker = InstalledProgramsWorker()
+        self.programs_worker.finished.connect(self.on_programs_scanned)
+        self.programs_worker.start()
     def done(self, result):
         self._stop_scan_worker()
         super().done(result)
     def _stop_scan_worker(self):
-        worker = getattr(self, "scan_worker", None)
-        if worker is None:
-            return
-        try:
-            if worker.isRunning():
-                worker.requestInterruption()
-                worker.wait(2000)
-        except Exception:
-            pass
-        if worker.isRunning():
-            # Keep the thread alive until it exits (PyQt6 aborts otherwise).
-            _running_scan_workers.add(worker)
-            worker.finished.connect(lambda w=worker: _forget_scan_worker(w))
+        for attr in ("scan_worker", "programs_worker"):
+            worker = getattr(self, attr, None)
+            if worker is None:
+                continue
+            try:
+                if worker.isRunning():
+                    # Do not wait on the GUI thread: PowerShell may still be
+                    # resolving shortcuts, and waiting here froze the window.
+                    worker.requestInterruption()
+                    _running_scan_workers.add(worker)
+                    worker.finished.connect(lambda w=worker: _forget_scan_worker(w))
+            except Exception:
+                pass
+    def show_list_page(self, index: int):
+        """Switch between the desktop shortcuts list and the programs list."""
+        self.lists_stack.setCurrentIndex(index)
+        self.desktop_list_btn.setChecked(index == 0)
+        self.programs_list_btn.setChecked(index == 1)
     def update_create_button_state(self):
         # getattr guard: textChanged fires before the other widgets exist.
         has_text = bool(self.name_input.text().strip())
         has_checked = False
-        shortcuts_list = getattr(self, "shortcuts_list", None)
-        if shortcuts_list is not None:
-            for i in range(shortcuts_list.count()):
-                item = shortcuts_list.item(i)
+        for list_attr in ("shortcuts_list", "programs_list"):
+            widget = getattr(self, list_attr, None)
+            if widget is None:
+                continue
+            for i in range(widget.count()):
+                item = widget.item(i)
                 if item.checkState() == Qt.CheckState.Checked:
                     has_checked = True
                     break
+            if has_checked:
+                break
         create_btn = getattr(self, "create_btn", None)
         if create_btn is not None:
             create_btn.set_available(has_text and has_checked)
@@ -1855,6 +2295,7 @@ class WidgetCreationWizardDialog(QDialog):
                 item = QListWidgetItem(tr("no_shortcuts_found"))
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
                 self.shortcuts_list.addItem(item)
+                self._scan_placeholder = True
                 self.update_create_button_state()
                 announce_speech(tr("scan_completed_none"))
                 return
@@ -1875,7 +2316,7 @@ class WidgetCreationWizardDialog(QDialog):
                         display_name = names_overrides.get(str(target_path)) or name
                         self._add_checkable_item(display_name, target_path, lnk_path, checked=True)
                         added_paths.add(safe_resolve_str(target_path))
-                    elif path.exists():
+                    elif path.exists() or is_apps_folder_target(p):
                         display_name = names_overrides.get(p) or item_display_name(path)
                         self._add_checkable_item(display_name, path, checked=True)
                         added_paths.add(safe_resolve_str(path))
@@ -1885,12 +2326,84 @@ class WidgetCreationWizardDialog(QDialog):
             else:
                 for name, target_path, lnk_path in desktop_items:
                     self._add_checkable_item(name, target_path, lnk_path, checked=False)
+            self._scan_placeholder = False
             self.update_create_button_state()
             announce_speech(tr("scan_completed_count", count=self.shortcuts_list.count()))
         except Exception:
             pass
         finally:
             self.shortcuts_list.blockSignals(False)
+            self._desktop_scan_done = True
+            # Programs may have been scanned before the desktop finished;
+            # append them now, deduplicating against the filled desktop list.
+            if self._programs_result is not None and not self._programs_applied:
+                self._apply_programs(*self._programs_result)
+    def on_programs_scanned(self, store_apps, user_programs):
+        """Remember scanned programs; apply them once the desktop list is ready."""
+        self._programs_result = (store_apps, user_programs)
+        if self._desktop_scan_done and not self._programs_applied:
+            self._apply_programs(store_apps, user_programs)
+    def _apply_programs(self, store_apps, user_programs):
+        """Fill the programs list with scanned programs grouped by category."""
+        self._programs_applied = True
+        self.programs_list.blockSignals(True)
+        try:
+            self.programs_list.clear()
+            self.programs_loading = False
+            names_overrides = {}
+            if self.is_editing:
+                names_data = load_item_names()
+                overrides = names_data.get(self.edit_widget_name)
+                if isinstance(overrides, dict):
+                    names_overrides = overrides
+            existing_keys = set()
+            # Programs that are already in the group (or have a desktop
+            # shortcut in the first list) are not shown twice.
+            for widget in (self.shortcuts_list, self.programs_list):
+                for i in range(widget.count()):
+                    p_str = widget.item(i).data(Qt.ItemDataRole.UserRole)
+                    if p_str:
+                        existing_keys.add(entry_key(p_str))
+            added = 0
+            categories = (
+                ("category_store_apps", store_apps),
+                ("category_user_programs", user_programs),
+            )
+            for header_key, entries in categories:
+                filtered = []
+                for name, target_str in entries:
+                    key = entry_key(target_str)
+                    if key in existing_keys:
+                        continue
+                    existing_keys.add(key)
+                    filtered.append((name, target_str))
+                if not filtered:
+                    continue
+                header = QListWidgetItem(tr(header_key, count=len(filtered)))
+                # Category headers are not selectable and cannot be checked.
+                header.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                font = header.font()
+                font.setBold(True)
+                header.setFont(font)
+                self.programs_list.addItem(header)
+                for name, target_str in filtered:
+                    display = names_overrides.get(target_str) or name
+                    item = QListWidgetItem(display)
+                    item.setData(Qt.ItemDataRole.UserRole, str(target_str))
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(Qt.CheckState.Unchecked)
+                    self.programs_list.addItem(item)
+                    added += 1
+            if added == 0:
+                empty_item = QListWidgetItem(tr("programs_not_found"))
+                empty_item.setFlags(empty_item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+                self.programs_list.addItem(empty_item)
+            self.update_create_button_state()
+            announce_speech(tr("programs_found_count", count=added))
+        except Exception:
+            pass
+        finally:
+            self.programs_list.blockSignals(False)
     def add_manual_file(self):
         file_path, _ = QFileDialog.getOpenFileName(self, tr("select_file_title"))
         if file_path:
@@ -1901,6 +2414,7 @@ class WidgetCreationWizardDialog(QDialog):
             self.add_custom_item_to_list(Path(folder_path))
     def add_custom_item_to_list(self, path: Path):
         path_str = str(path)
+        self.show_list_page(0)
         for i in range(self.shortcuts_list.count()):
             item = self.shortcuts_list.item(i)
             if item.data(Qt.ItemDataRole.UserRole) == path_str:
@@ -1945,16 +2459,24 @@ class WidgetCreationWizardDialog(QDialog):
             report_warning(self, "enter_widget_name_err", title_key="error_title")
             return
         selected_items = []
+        selected_app_display = {}
         desktop_shortcuts_to_clean = []
-        for i in range(self.shortcuts_list.count()):
-            item = self.shortcuts_list.item(i)
-            if item.checkState() != Qt.CheckState.Checked:
-                continue
-            target_path_str = item.data(Qt.ItemDataRole.UserRole)
-            if not target_path_str:
-                continue
+        checked_entries = []
+        for widget in (self.shortcuts_list, self.programs_list):
+            for i in range(widget.count()):
+                item = widget.item(i)
+                if item.checkState() != Qt.CheckState.Checked:
+                    continue
+                target_path_str = item.data(Qt.ItemDataRole.UserRole)
+                if not target_path_str:
+                    continue
+                checked_entries.append((item, target_path_str))
+        for item, target_path_str in checked_entries:
             target_p = Path(target_path_str)
             selected_items.append(target_p)
+            if is_apps_folder_target(target_path_str):
+                # Store apps have no readable file name; keep the friendly name.
+                selected_app_display[target_path_str] = item.text()
             lnk_path_str = item.data(Qt.ItemDataRole.UserRole + 2)
             if not lnk_path_str:
                 continue
@@ -1994,7 +2516,18 @@ class WidgetCreationWizardDialog(QDialog):
                     if p not in kept_paths:
                         del overrides[p]
                 save_item_names(names_data)
-            create_desktop_shortcut(new_widget_name)
+            if selected_app_display:
+                if not isinstance(overrides, dict):
+                    overrides = {}
+                    names_data[new_widget_name] = overrides
+                overrides_changed = False
+                for p_str, display in selected_app_display.items():
+                    if display and overrides.get(p_str) != display:
+                        overrides[p_str] = display
+                        overrides_changed = True
+                if overrides_changed:
+                    save_item_names(names_data)
+            create_desktop_shortcut_async(new_widget_name)
             self.saved_widget_name = new_widget_name
             self.accept()
         except Exception as e:
@@ -2074,6 +2607,8 @@ class DesktopOrganizerWindow(QMainWindow):
             settings["confirm_exit"] = dialog.confirm_exit
             settings["check_updates"] = dialog.check_updates
             settings["close_widget_on_launch"] = dialog.close_widget_on_launch
+            settings["hide_file_extensions"] = dialog.hide_file_extensions
+            set_hide_file_extensions(dialog.hide_file_extensions)
             save_settings(settings)
             self.retranslate_ui()
             # Announce a language change only when the user actually picked a
@@ -2199,19 +2734,18 @@ class DesktopOrganizerWindow(QMainWindow):
             self.widgets_list.setCurrentItem(item)
         self.widgets_menu.exec(self.widgets_list.viewport().mapToGlobal(pos))
     def create_shortcut_for_selected_widget(self):
-        """Create (or refresh) the desktop shortcut for the selected widget."""
-        current_item = self.widgets_list.currentItem()
-        if current_item is None:
+        """Create (or refresh) desktop shortcuts for all checked groups.
+        When nothing is checked, use the current item."""
+        names = self._checked_widget_names()
+        if not names:
+            current_item = self.widgets_list.currentItem()
+            name = current_item.data(Qt.ItemDataRole.UserRole) if current_item else None
+            if name:
+                names = [name]
+        if not names:
             announce_speech(tr("select_widget_first"))
             return
-        widget_name = current_item.data(Qt.ItemDataRole.UserRole)
-        if not widget_name:
-            announce_speech(tr("select_widget_first"))
-            return
-        if create_desktop_shortcut(widget_name):
-            announce_speech(tr("shortcut_created_announce", name=widget_name))
-        else:
-            announce_speech(tr("shortcut_unavailable_announce"))
+        create_desktop_shortcuts_async(names)
     def open_widget_view(self, item):
         widget_name = item.data(Qt.ItemDataRole.UserRole)
         if widget_name:
